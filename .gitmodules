@@ -1,0 +1,3 @@
+[submodule "subprojects/NoGraphicsAPI"]
+	path = subprojects/NoGraphicsAPI
+	url = https://github.com/loopunit/NoGraphicsAPI
