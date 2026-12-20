@@ -35,7 +35,6 @@ nographicsapi_opt_var.add_cmake_defines(
     'CMAKE_CXX_COMPILE_FEATURES': 'cxx_std_11;cxx_std_14;cxx_std_17;cxx_std_20',
   },
 )
-sources = ['quux.cpp', xdg_shell, xdg_decoration]
 
 nographicsapi_subproj = cmake.subproject('NoGraphicsAPI', options: nographicsapi_opt_var)
 nographicsapi_dep = nographicsapi_subproj.dependency('NoGraphicsAPI')
@@ -134,6 +133,18 @@ if host_machine.cpu_family() in ['x86', 'x86_64']
 
   add_project_arguments(simd_args, language: ['c', 'cpp'])
 endif
+
+sources = [
+  'quux.cpp',
+  xdg_shell,
+  xdg_decoration,
+  'imgui/imgui_demo.cpp',
+  'imgui/imgui_draw.cpp',
+  'imgui/imgui_tables.cpp',
+  'imgui/imgui_widgets.cpp',
+  'imgui/imgui.cpp',
+  'imgui_impl_nographicsapi.cpp',
+]
 
 exe = executable(
   'quux',

@@ -18,6 +18,9 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "imgui/imgui.h"
+#include "imgui_impl_nographicsapi.h"
+
 // Free the returned bytes after creating the PSO.
 inline gpu::Span<byte> read_shader(const char* path) noexcept
 {
@@ -332,11 +335,18 @@ void close_example_window(void*& handle) noexcept
 #include "cube_shared.h"
 
 namespace {
+    constexpr uint64 cpu_visible_heap_size = 256 * 1024 * 1024;
+    constexpr uint64 gpu_only_heap_size = 256 * 1024 * 1024;
+    constexpr uint64 texture_heap_size = 256 * 1024 * 1024;
+    constexpr uint64 cpu_visible_transient_frame_size = 1 * 1024 * 1024;
+
+    constexpr uint64 texture_allocator_count = 256;
+    constexpr uint64 texture_descriptor_count = 256;
+    constexpr uint64 sampler_descriptor_count = 256;
+
     constexpr uint32 texture_width = 256;
     constexpr uint32 texture_height = 256;
     constexpr size_t texture_byte_count = size_t(texture_width) * texture_height * 4;
-    constexpr uint64 data_heap_size = 1024 * 1024;
-    constexpr uint64 texture_heap_size = 256 * 1024 * 1024;
     constexpr float radians_per_frame = 4.0f * math::pi / 180.0f;
 
     constexpr CubeVertex cube_vertices[] = {
@@ -377,6 +387,26 @@ namespace {
 
     constexpr size_t cube_vertex_count = sizeof(cube_vertices) / sizeof(cube_vertices[0]);
     constexpr uint32 cube_index_count = uint32(sizeof(cube_indices) / sizeof(cube_indices[0]));
+
+    gpu::PSO* load_graphics_pso(gpu::Device* device, const char* vert_shader, const char* frag_shader)
+    {
+        const gpu::Span<byte> vertex_code = read_shader(vert_shader);
+        const gpu::Span<byte> fragment_code = read_shader(frag_shader);
+        gpu::PSO* new_pso = gpu::create_graphics_pso(
+            device,
+            {
+                .vertex = { .code = { vertex_code.data, vertex_code.size }, .entry_point = "vertexMain" },
+                .fragment = { .code = { fragment_code.data, fragment_code.size }, .entry_point = "fragmentMain" },
+                .color_targets = { { .format = gpu::Format::bgra8_srgb } },
+                .depth_format = gpu::Format::d32_float,
+                .rasterization = { .cull = gpu::CullMode::clockwise },
+            }
+        );
+        free(fragment_code.data);
+        free(vertex_code.data);
+        return new_pso;
+    }
+
 } // namespace
 
 int main()
@@ -385,11 +415,14 @@ int main()
     constexpr uint32 height = 512;
 
     void* window = open_example_window("NoGraphicsAPI triangle", width, height);
-    gpu::Device* device = gpu::create_device({ .window = window, .swapchain_format = gpu::Format::bgra8_srgb }).device;
-
-    if (!window || !device)
+    if (!window)
     {
-        gpu::destroy_device(device);
+        return 1;
+    }
+
+    gpu::Device* device = gpu::create_device({ .window = window, .swapchain_format = gpu::Format::bgra8_srgb }).device;
+    if (!device)
+    {
         close_example_window(window);
         return 1;
     }
@@ -397,25 +430,12 @@ int main()
     const gpu::DeviceCaps& caps = get_device_caps(device);
     printf("Using %s\n", caps.device_name);
 
-    gpu::TimelinePoint latest_completion{ .semaphore = gpu::create_timeline_semaphore(device) };
-
     //
 
+    gpu::TimelinePoint latest_completion{ .semaphore = gpu::create_timeline_semaphore(device) };
+
     // Shaders
-    const gpu::Span<byte> vertex_code = read_shader("cube.vert.shader");
-    const gpu::Span<byte> fragment_code = read_shader("cube.frag.shader");
-    gpu::PSO* cube_pso = gpu::create_graphics_pso(
-        device,
-        {
-            .vertex = { .code = { vertex_code.data, vertex_code.size }, .entry_point = "vertexMain" },
-            .fragment = { .code = { fragment_code.data, fragment_code.size }, .entry_point = "fragmentMain" },
-            .color_targets = { { .format = gpu::Format::bgra8_srgb } },
-            .depth_format = gpu::Format::d32_float,
-            .rasterization = { .cull = gpu::CullMode::clockwise },
-        }
-    );
-    free(fragment_code.data);
-    free(vertex_code.data);
+    gpu::PSO* cube_pso = load_graphics_pso(device, "cube.vert.shader", "cube.frag.shader");
     if (!cube_pso)
     {
         gpu::destroy_device(device);
@@ -424,26 +444,29 @@ int main()
     }
 
     // GPU resources
-    gpu::GpuHeap data_heap = create_gpu_heap(device, data_heap_size);
-    gpu::BumpAllocator data_allocator(data_heap.range);
-    const gpu::GpuCpuRange<byte> frame_ranges[2]{ data_allocator.allocate(4096), data_allocator.allocate(4096) };
-    const gpu::GpuCpuRange<CubeVertex> vertex_allocation = data_allocator.allocate<CubeVertex>(cube_vertex_count);
-    const gpu::GpuCpuRange<uint16> index_allocation = data_allocator.allocate<uint16>(cube_index_count);
-    byte* texture_bytes = new byte[texture_byte_count];
-    memcpy(vertex_allocation.cpu, cube_vertices, sizeof(cube_vertices));
-    memcpy(index_allocation.cpu, cube_indices, sizeof(cube_indices));
-    read_binary_file("lunarg_logo_256x256.rgba8", gpu::Span<byte>(texture_bytes, texture_byte_count));
-
-    gpu::UploadQueue uploads(device, texture_byte_count);
-    gpu::TextureDescriptorHeap* texture_descriptor_heap = gpu::create_texture_descriptor_heap(device, 1);
-    gpu::SamplerDescriptorHeap* sampler_descriptor_heap = gpu::create_sampler_descriptor_heap(device, 1);
-    gpu::TextureHeap texture_heap = gpu::create_texture_heap(device, texture_heap_size);
-    gpu::TextureAllocator texture_allocator(device, texture_heap, 16);
-
     gpu::CommandPool* command_pools[] = { gpu::create_command_pool(device), gpu::create_command_pool(device) };
     gpu::CommandBuffer* texture_commands = gpu::begin_commands(command_pools[0]);
 
-    // Textures
+    gpu::UploadQueue upload_queue(device);
+
+    gpu::GpuHeap cpu_visible_heap = gpu::create_gpu_heap(device, cpu_visible_heap_size, gpu::MemoryType::cpu_visible);
+    gpu::GpuHeap gpu_only_heap = gpu::create_gpu_heap(device, gpu_only_heap_size, gpu::MemoryType::gpu_only);
+    gpu::TextureHeap texture_heap = gpu::create_texture_heap(device, texture_heap_size);
+    gpu::TextureDescriptorHeap* texture_descriptor_heap = gpu::create_texture_descriptor_heap(device, texture_descriptor_count);
+    gpu::SamplerDescriptorHeap* sampler_descriptor_heap = gpu::create_sampler_descriptor_heap(device, sampler_descriptor_count);
+
+    gpu::TextureAllocator texture_allocator(device, texture_heap, texture_allocator_count);
+    gpu::BumpAllocator cpu_visible_allocator(cpu_visible_heap.range);
+    gpu::BumpAllocator gpu_only_allocator(gpu_only_heap.range);
+
+    // Allocate cpu-gpu resources
+    const gpu::GpuCpuRange<byte> cpu_visible_transient_frame_ranges[2]{ cpu_visible_allocator.allocate(cpu_visible_transient_frame_size),
+                                                                        cpu_visible_allocator.allocate(cpu_visible_transient_frame_size) };
+
+    // Allocate gpu resources
+    const gpu::GpuCpuRange<CubeVertex> vertex_allocation = gpu_only_allocator.allocate<CubeVertex>(cube_vertex_count);
+    const gpu::GpuCpuRange<uint16> index_allocation = gpu_only_allocator.allocate<uint16>(cube_index_count);
+
     gpu::PlacedTexture texture = texture_allocator.allocate(
         {
             .extent = { .x = texture_width, .y = texture_height, .z = 1 },
@@ -452,8 +475,9 @@ int main()
         }
     );
 
-    initialize_texture(texture_commands, texture.texture);
-    write_texture_descriptor(texture_descriptor_heap, 0, texture.texture, gpu::TextureDescriptorType::sampled);
+    // Creating the texture is a prerequisite to uploading the texture
+    gpu::initialize_texture(texture_commands, texture.texture);
+    gpu::write_texture_descriptor(texture_descriptor_heap, 0, texture.texture, gpu::TextureDescriptorType::sampled);
     gpu::write_sampler_descriptor(
         sampler_descriptor_heap,
         0,
@@ -465,39 +489,96 @@ int main()
         }
     );
     gpu::end_commands(texture_commands);
+
     latest_completion.value++;
     gpu::submit(device, { .commands = { texture_commands }, .completion = latest_completion });
-    uploads.upload_texture(texture.texture, { texture_bytes, texture_byte_count });
-    delete[] texture_bytes;
-    uploads.wait();
-    uploads.destroy();
 
-    gpu::PlacedTexture depth{};
-    gpu::RenderView* depth_render_view = nullptr;
-    gpu::uint32x2 depth_extent{};
+    // Uploading
+    byte* texture_bytes = new byte[texture_byte_count];
+    read_binary_file("lunarg_logo_256x256.rgba8", gpu::Span<byte>(texture_bytes, texture_byte_count));
+    upload_queue.upload_texture(texture.texture, { texture_bytes, texture_byte_count });
+    delete[] texture_bytes; // the local data doesn't need to stick around
+
+    upload_queue.upload_buffer(gpu::gpu_range(index_allocation), { cube_indices, sizeof(cube_indices) });
+    upload_queue.upload_buffer(gpu::gpu_range(vertex_allocation), { cube_vertices, sizeof(cube_vertices) });
+
+    upload_queue.wait();
+    upload_queue.destroy();
+
+    // Persistent frame data
     uint64 frame_index = 0;
     const float4x4 view = math::look_at_rh({ .x = 0.0f, .y = 3.0f, .z = 5.0f }, { .x = 0.0f, .y = 0.0f, .z = 0.0f }, { .x = 0.0f, .y = 1.0f, .z = 0.0f });
 
     //
 
+    IMGUI_CHECKVERSION();
+
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+
+    // Setup Dear ImGui style
+    ImGuiStyle& style = ImGui::GetStyle();
+    ImGui::StyleColorsDark();
+    // ImGui::StyleColorsLight();
+    // style.FontSizeBase = 16.0f;           // Default to 13.0f when unspecified, which allows crisp legacy font for non-4K screens.
+    style.FrameRounding = 3.0f;
+    style.GrabRounding = 3.0f;
+
+    ImGui_ImplNoGraphicsAPIPlatform_Init();
+    ImGui_ImplNoGraphicsAPIRender_Init();
+
+    //
+
     while (pump_example_window(window))
     {
+        // Transient frame data
+        gpu::PlacedTexture depth{};
+        gpu::RenderView* depth_render_view = nullptr;
+        gpu::uint32x2 depth_extent{};
+
+        // Block until a frame is availiable
         if (latest_completion.value >= 2)
+        {
             gpu::wait_timeline({ .semaphore = latest_completion.semaphore, .value = latest_completion.value - 1 });
-        gpu::BumpAllocator frame_data(frame_ranges[latest_completion.value % 2], gpu::get_device_caps(device).root_alignment);
+        }
+
+        // Update imgui
+        ImGui_ImplNoGraphicsAPIPlatform_NewFrame();
+        ImGui_ImplNoGraphicsAPIRender_NewFrame();
+        ImGui::NewFrame();
+        ImGui::ShowDemoWindow(nullptr);
+        ImGui::Render(); // TODO: get the draw data and upload buffers
+
+        // Allocators for the frame
+        gpu::BumpAllocator cpu_visible_transient_frame_data(
+            cpu_visible_transient_frame_ranges[latest_completion.value % 2],
+            gpu::get_device_caps(device).root_alignment
+        );
+
+        // Commands for the frame
         gpu::CommandPool* command_pool = command_pools[latest_completion.value % 2];
         gpu::reset_command_pool(command_pool);
         gpu::CommandBuffer* commands = gpu::begin_commands(command_pool);
+
+        // Acquire the frame's swapchain
+        // frame.extent should match what imgui was updated with
         const gpu::SwapchainFrame frame = gpu::acquire(commands);
         if (!frame.render_view)
+        {
             continue;
+        }
 
-        // Window resize?
+        // Handle window resize
         if (frame.extent.x != depth_extent.x || frame.extent.y != depth_extent.y)
         {
             if (depth.texture)
+            {
                 gpu::wait_timeline(latest_completion);
+            }
             gpu::destroy_render_view(depth_render_view);
+
+            // TODO: couldn't we simply skip the reallocation if the next size is smaller?
+            // it would need reinitilization still
             texture_allocator.free(depth);
             depth = texture_allocator.allocate(
                 {
@@ -511,10 +592,11 @@ int main()
             depth_extent = frame.extent;
         }
 
-        // Render
+        // Set descriptors for the cube's texture
         gpu::set_texture_descriptor_heap(commands, texture_descriptor_heap);
         gpu::set_sampler_descriptor_heap(commands, sampler_descriptor_heap);
 
+        // Execution order barrier
         gpu::barrier(
             commands,
             gpu::Stage::depth_stencil_tests,
@@ -523,6 +605,7 @@ int main()
             gpu::Access::depth_stencil_write
         );
 
+        // Begin render commands
         gpu::begin_render_pass(
         commands, {
                       .colors = {{
@@ -541,9 +624,10 @@ int main()
         gpu::set_depth_stencil(commands, { .depth_test = true, .depth_write = true });
         gpu::bind_pso(commands, cube_pso);
 
+        // Draw the cube
         float4x4 projection = math::perspective_rh_zo(45.0f * math::pi / 180.0f, float(frame.extent.x) / float(frame.extent.y), 0.1f, 100.0f);
         projection.rows[1].y = -projection.rows[1].y;
-        const gpu::GpuCpuRange<CubeRootArguments> root = frame_data.allocate_root<CubeRootArguments>();
+        const gpu::GpuCpuRange<CubeRootArguments> root = cpu_visible_transient_frame_data.allocate_root<CubeRootArguments>();
         *root.cpu = {
             .vertices = vertex_allocation.gpu,
             .transform = projection * view * math::rotation_y(radians_per_frame * float(frame_index++)),
@@ -551,13 +635,22 @@ int main()
 
         gpu::draw_indexed(commands, root.gpu, gpu::gpu_range(index_allocation), gpu::IndexType::uint16, cube_index_count);
 
+        // Complete the render commands
         gpu::end_render_pass(commands);
         gpu::end_commands(commands);
+
+        // Submit frame
         latest_completion.value++;
         gpu::submit_and_present(device, { .commands = { commands }, .completion = latest_completion });
     }
 
     wait_idle(device);
+
+    //
+    ImGui_ImplNoGraphicsAPIRender_Shutdown();
+    ImGui_ImplNoGraphicsAPIPlatform_Shutdown();
+    ImGui::DestroyContext();
+    //
 
     destroy_command_pool(command_pools[1]);
     destroy_command_pool(command_pools[0]);
